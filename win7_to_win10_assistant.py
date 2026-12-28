@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Windows 7 -> Windows 10 upgrade launcher; Microsoft's Setup performs the upgrade."""
+import ctypes
+import hashlib
+import logging
+import os
+import shutil
+import sys
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+import webbrowser
+
+APP_NAME = "Windows 7 to Windows 10 Assistant"
+MICROSOFT_DOWNLOAD_URL = "https://www.microsoft.com/software-download/windows10"
+
+
+def app_data_dir():
+    base = os.environ.get("LOCALAPPDATA")
+    root = Path(base) if base else Path.home() / "AppData" / "Local"
+    folder = root / "Win7ToWin10Assistant"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+APP_DIR = app_data_dir()
+logging.basicConfig(filename=str(APP_DIR / "assistant.log"), level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+
+
+def windows_version_text():
+    if os.name != "nt":
+        return "Not running on Windows"
+    v = sys.getwindowsversion()
+    labels = {(6, 1): "Windows 7", (6, 2): "Windows 8",
+              (6, 3): "Windows 8.1", (10, 0): "Windows 10/11"}
+    return "{} ({}.{} build {})".format(labels.get((v.major, v.minor), "Windows"),
+                                         v.major, v.minor, v.build)
+
+
+def system_drive_free_space():
+    if os.name != "nt":
+        return "Unavailable"
+    drive = os.environ.get("SystemDrive", "C:") + "\\"
+    try:
+        return "{:.1f} GB free on {}".format(shutil.disk_usage(drive).free / 1024**3, drive)
+    except OSError:
+        return "Could not read system-drive free space"
+
+
+def is_windows_executable(path):
+    try:
+        with path.open("rb") as stream:
+            return stream.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def launch_as_admin(executable, working_directory):
+    if os.name != "nt":
+        raise RuntimeError("This launcher can only start Windows installers on Windows.")
+    shell32 = ctypes.windll.shell32
+    shell32.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+        ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+    shell32.ShellExecuteW.restype = ctypes.c_void_p
+    result = shell32.ShellExecuteW(None, "runas", str(executable), None,
+                                   str(working_directory), 1)
+    code = int(result) if result is not None else 0
+    if code <= 32:
+        raise OSError("Windows could not start the installer (ShellExecute error {}).".format(code))
+
+
+class UpgradeAssistant:
+    def __init__(self, root):
+        self.root = root
+        root.title(APP_NAME)
+        root.geometry("720x610")
+        root.minsize(650, 570)
+        root.option_add("*Font", "Segoe UI 10")
+        self.selected_file = tk.StringVar(value="No installer selected")
+        self.backup_confirmed = tk.BooleanVar(value=False)
+        self.status = tk.StringVar(value="Select Microsoft's Media Creation Tool .exe.")
+        self.build_ui()
+        self.refresh_button()
+
+    def build_ui(self):
+        outer = ttk.Frame(self.root, padding=18)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="Windows 7 → Windows 10",
+                  font=("Segoe UI", 19, "bold")).pack(anchor="w")
+        ttk.Label(outer, text="Launch the official Microsoft installer for an in-place upgrade.",
+                  wraplength=670).pack(anchor="w", pady=(5, 14))
+        info = ttk.LabelFrame(outer, text="Computer information", padding=12)
+        info.pack(fill="x", pady=(0, 12))
+        ttk.Label(info, text="Detected system: " + windows_version_text()).pack(anchor="w")
+        ttk.Label(info, text="System drive: " + system_drive_free_space()).pack(anchor="w", pady=(4, 0))
+        frame = ttk.LabelFrame(outer, text="Windows installation file", padding=12)
+        frame.pack(fill="x", pady=(0, 12))
+        ttk.Label(frame, text="Choose MediaCreationTool*.exe or setup.exe from complete extracted installation media.",
+                  wraplength=650).pack(anchor="w")
+        row = ttk.Frame(frame)
+        row.pack(fill="x", pady=(10, 0))
+        ttk.Label(row, textvariable=self.selected_file, wraplength=490).pack(
+            side="left", fill="x", expand=True, padx=(0, 10))
+        ttk.Button(row, text="Browse…", command=self.choose_file).pack(side="right")
+        ttk.Label(frame, text="The Media Creation Tool is not manually unpacked. Microsoft Setup handles the installation files. Keep setup.exe beside its sources folder.",
+                  wraplength=650).pack(anchor="w", pady=(10, 0))
+        backup = ttk.LabelFrame(outer, text="Before continuing", padding=12)
+        backup.pack(fill="x", pady=(0, 12))
+        ttk.Label(backup, text="Back up important documents, photos, browser data, and irreplaceable files to an external drive first.",
+                  wraplength=650).pack(anchor="w")
+        ttk.Checkbutton(backup, text="I have backed up my important files.",
+                        variable=self.backup_confirmed, command=self.refresh_button).pack(anchor="w", pady=(10, 0))
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x", pady=(2, 8))
+        self.launch_button = ttk.Button(actions, text="Launch Windows Setup as administrator",
+                                        command=self.launch_installer)
+        self.launch_button.pack(side="left", fill="x", expand=True)
+        ttk.Button(actions, text="Microsoft download page",
+                   command=lambda: webbrowser.open(MICROSOFT_DOWNLOAD_URL)).pack(side="left", padx=(8, 0))
+        ttk.Separator(outer).pack(fill="x", pady=(10, 8))
+        ttk.Label(outer, textvariable=self.status, wraplength=670).pack(anchor="w")
+        ttk.Label(outer, text="In Windows Setup, choose 'Keep personal files and apps'. If that option is unavailable, stop; do not continue with 'Nothing'.",
+                  wraplength=670).pack(anchor="w", pady=(12, 0))
+        ttk.Label(outer, text="Windows 10 support ended October 14, 2025; it no longer receives regular security updates.",
+                  wraplength=670).pack(anchor="w", pady=(10, 0))
+
+    def refresh_button(self):
+        ready = self.selected_file.get() != "No installer selected" and self.backup_confirmed.get()
+        self.launch_button.configure(state="normal" if ready else "disabled")
+
+    def choose_file(self):
+        chosen = filedialog.askopenfilename(parent=self.root,
+            title="Select Windows 10 installer",
+            filetypes=[("Windows executable", "*.exe"), ("All files", "*.*")])
+        if not chosen:
+            return
+        path = Path(chosen)
+        if path.suffix.lower() != ".exe" or not is_windows_executable(path):
+            messagebox.showerror(APP_NAME, "That file does not appear to be a valid Windows .exe.", parent=self.root)
+            return
+        self.selected_file.set(str(path))
+        self.status.set("Selected: {} ({:.1f} MB)".format(path.name, path.stat().st_size / 1048576))
+        self.refresh_button()
+
+    def launch_installer(self):
+        source = Path(self.selected_file.get())
+        if not source.is_file() or not is_windows_executable(source):
+            messagebox.showerror(APP_NAME, "The selected installer is no longer available.", parent=self.root)
+            return
+        if not self.backup_confirmed.get():
+            return
+        name = source.name.lower()
+        is_setup = name == "setup.exe"
+        is_mct = "mediacreationtool" in name
+        if not is_setup and not is_mct:
+            if not messagebox.askyesno(APP_NAME, "This is not a typical MediaCreationTool or setup.exe. Continue only if it is an authentic Microsoft installer.", parent=self.root):
+                return
+        try:
+            if is_setup:
+                if not (source.parent / "sources").is_dir():
+                    if not messagebox.askyesno(APP_NAME, "No adjacent sources folder was found. Continue anyway?", parent=self.root):
+                        return
+                target, cwd = source, source.parent
+            else:
+                staging = APP_DIR / "Staging"
+                staging.mkdir(parents=True, exist_ok=True)
+                target = staging / source.name
+                if source.resolve() != target.resolve():
+                    shutil.copy2(str(source), str(target))
+                cwd = staging
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            logging.info("Launching %s SHA256=%s", target, digest)
+            launch_as_admin(target, cwd)
+            self.status.set("Windows Setup started. Follow Microsoft's installer.")
+            messagebox.showinfo(APP_NAME, "In Setup, choose 'Upgrade this PC now' if offered, then select 'Keep personal files and apps'. Verify that choice before installing.", parent=self.root)
+        except Exception as exc:
+            logging.exception("Installer launch failed")
+            self.status.set("Could not launch installer: {}".format(exc))
+            messagebox.showerror(APP_NAME, "Could not launch installer:\n\n{}".format(exc), parent=self.root)
+
+
+def main():
+    if os.name != "nt":
+        print("This program is intended for Windows 7 or later.")
+        return 1
+    root = tk.Tk()
+    UpgradeAssistant(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
