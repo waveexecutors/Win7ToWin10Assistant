@@ -1,0 +1,47 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "win7_to_win10_assistant.py"
+      - ".github/workflows/build-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }} EXE
+    runs-on: windows-2019
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python 3.8.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.8.10"
+          architecture: ${{ matrix.arch }}
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip && python -m pip install "pyinstaller==5.13.2"
+      - name: Compile executable
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Win7ToWin10Assistant win7_to_win10_assistant.py
+      - name: Verify executable exists
+        shell: pwsh
+        run: |
+          if (!(Test-Path "dist/Win7ToWin10Assistant.exe")) {
+            throw "PyInstaller did not produce the expected executable."
+          }
+          Get-Item "dist/Win7ToWin10Assistant.exe" | Format-List Name,Length
+      - name: Upload compiled EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: Win7ToWin10Assistant-${{ matrix.arch }}
+          path: dist/Win7ToWin10Assistant.exe
+          if-no-files-found: error
+          retention-days: 30
