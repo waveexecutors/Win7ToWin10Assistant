@@ -5,6 +5,7 @@ import hashlib
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import tkinter as tk
 from datetime import datetime
@@ -64,6 +65,44 @@ def is_windows_executable(path):
     except OSError:
         return False
 
+def verify_microsoft_signature(path):
+    """Fail closed unless Windows PowerShell validates a Microsoft Authenticode signature."""
+    if os.name != "nt":
+        raise RuntimeError("Signature verification is available only on Windows.")
+    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not powershell:
+        raise RuntimeError(
+            "PowerShell was not found, so the installer's publisher cannot be verified. "
+            "Nothing was launched. Install a supported Windows PowerShell version and try again."
+        )
+    script = (
+        "$p = $args[0]; "
+        "if (-not (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue)) "
+        "{ Write-Output 'UNAVAILABLE|'; exit 3 }; "
+        "$s = Get-AuthenticodeSignature -LiteralPath $p; "
+        "$subject = ''; if ($s.SignerCertificate) { $subject = $s.SignerCertificate.Subject }; "
+        "Write-Output ($s.Status.ToString() + '|' + $subject)"
+    )
+    try:
+        output = subprocess.check_output(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", script, str(path)],
+            stderr=subprocess.STDOUT, universal_newlines=True,
+            timeout=30
+        ).strip()
+    except Exception as exc:
+        raise RuntimeError(
+            "Windows could not verify the installer's digital signature. "
+            "Nothing was launched. Details: {}".format(exc)
+        )
+    status, separator, subject = output.partition("|")
+    trusted_publisher = ("CN=Microsoft Corporation" in subject or
+                         "CN=Microsoft Windows" in subject)
+    if status != "Valid" or not separator or not trusted_publisher:
+        raise RuntimeError(
+            "The selected file does not have a valid Microsoft digital signature. "
+            "Do not run it. Download Windows installation media directly from Microsoft's website."
+        )
+
 
 def estimate_profile_size(profile):
     """Estimate bytes copied, excluding AppData and Windows shell junctions."""
@@ -91,6 +130,14 @@ def backup_user_profile(destination):
     try:
         destination.relative_to(profile)
         raise RuntimeError("Choose a backup folder outside your Windows user profile.")
+    except ValueError:
+        pass
+    if destination == Path(destination.anchor):
+        raise RuntimeError("Choose a named backup folder, not the drive root itself.")
+    windows_dir = Path(os.environ.get("WINDIR", r"C:\\Windows")).resolve()
+    try:
+        destination.relative_to(windows_dir)
+        raise RuntimeError("Do not store the backup inside the Windows system folder.")
     except ValueError:
         pass
     destination.mkdir(parents=True, exist_ok=True)
@@ -152,7 +199,6 @@ class UpgradeAssistant:
         root.title(APP_NAME)
         root.geometry("780x760")
         root.minsize(700, 700)
-        root.option_add("*Font", "Segoe UI 10")
         self.selected_file = tk.StringVar(value="No installer selected")
         self.backup_destination = tk.StringVar(value="No backup folder selected")
         self.status = tk.StringVar(value="Choose a backup folder on this PC and Microsoft's installer.")
@@ -241,6 +287,31 @@ class UpgradeAssistant:
         if not source.is_file() or not is_windows_executable(source):
             messagebox.showerror(APP_NAME, "The selected installer is no longer available.", parent=self.root)
             return
+        installer_name = source.name.lower()
+        is_setup = installer_name == "setup.exe"
+        is_mct = installer_name.startswith("mediacreationtool") and installer_name.endswith(".exe")
+        if not is_setup and not is_mct:
+            messagebox.showerror(
+                APP_NAME,
+                "Only setup.exe from complete Windows installation media or Microsoft's "
+                "MediaCreationTool*.exe is accepted. Other executables are blocked.",
+                parent=self.root
+            )
+            return
+        if is_setup and not (source.parent / "sources").is_dir():
+            messagebox.showerror(
+                APP_NAME,
+                "The required adjacent 'sources' folder was not found. Select setup.exe "
+                "from complete Windows installation media.",
+                parent=self.root
+            )
+            return
+        try:
+            verify_microsoft_signature(source)
+        except Exception as exc:
+            logging.warning("Installer signature verification blocked launch: %s", exc)
+            messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+            return
         try:
             resolved_destination = destination.resolve()
             profile = Path.home().resolve()
@@ -271,18 +342,7 @@ class UpgradeAssistant:
         try:
             backup_path, count = backup_user_profile(destination)
             self.status.set("Backup complete: {} files. Preparing Windows Setup…".format(count))
-            name = source.name.lower()
-            is_setup = name == "setup.exe"
-            is_mct = "mediacreationtool" in name
-            if not is_setup and not is_mct:
-                if not messagebox.askyesno(APP_NAME, "This is not a typical MediaCreationTool or setup.exe. Continue only if it is an authentic Microsoft installer.", parent=self.root):
-                    self.status.set("Backup completed at {}. Installer was not launched.".format(backup_path))
-                    return
             if is_setup:
-                if not (source.parent / "sources").is_dir():
-                    if not messagebox.askyesno(APP_NAME, "No adjacent sources folder was found. Continue anyway?", parent=self.root):
-                        self.status.set("Backup completed at {}. Installer was not launched.".format(backup_path))
-                        return
                 target, cwd = source, source.parent
             else:
                 staging = APP_DIR / "Staging"
