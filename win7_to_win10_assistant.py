@@ -65,8 +65,25 @@ def is_windows_executable(path):
         return False
 
 
+def estimate_profile_size(profile):
+    """Estimate bytes copied, excluding AppData and Windows shell junctions."""
+    total = 0
+    for current, dirs, files in os.walk(str(profile), topdown=True):
+        dirs[:] = [name for name in dirs
+                   if name.lower() not in PROFILE_EXCLUDES
+                   and not (Path(current) / name).is_symlink()]
+        for name in files:
+            path = Path(current) / name
+            try:
+                if not path.is_symlink():
+                    total += path.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
 def backup_user_profile(destination):
-    """Copy the current user's profile, excluding volatile AppData and shell junctions."""
+    """Copy the current user's profile to a chosen folder, including same-drive destinations."""
     profile = Path.home().resolve()
     destination = Path(destination).resolve()
     if not profile.is_dir():
@@ -76,6 +93,12 @@ def backup_user_profile(destination):
         raise RuntimeError("Choose a backup folder outside your Windows user profile.")
     except ValueError:
         pass
+    destination.mkdir(parents=True, exist_ok=True)
+    required = estimate_profile_size(profile)
+    free = shutil.disk_usage(str(destination)).free
+    if free < int(required * 1.05) + 100 * 1024 * 1024:
+        raise RuntimeError("Not enough free space. Estimated need: {:.1f} GB; available: {:.1f} GB.".format(
+            required / 1024**3, free / 1024**3))
     target = destination / ("Win7ToWin10Backup_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
     target.mkdir(parents=True, exist_ok=False)
 
@@ -127,12 +150,12 @@ class UpgradeAssistant:
     def __init__(self, root):
         self.root = root
         root.title(APP_NAME)
-        root.geometry("760x700")
-        root.minsize(680, 640)
+        root.geometry("780x760")
+        root.minsize(700, 700)
         root.option_add("*Font", "Segoe UI 10")
         self.selected_file = tk.StringVar(value="No installer selected")
-        self.backup_destination = tk.StringVar(value="No backup drive selected")
-        self.status = tk.StringVar(value="Choose an external backup drive and Microsoft's installer.")
+        self.backup_destination = tk.StringVar(value="No backup folder selected")
+        self.status = tk.StringVar(value="Choose a backup folder on this PC and Microsoft's installer.")
         self.build_ui()
         self.refresh_button()
 
@@ -150,15 +173,15 @@ class UpgradeAssistant:
 
         backup = ttk.LabelFrame(outer, text="1. Automatic personal-file backup", padding=12)
         backup.pack(fill="x", pady=(0, 12))
-        ttk.Label(backup, text="Select an external drive or another drive with enough free space. The app copies your Windows user-profile files, including Desktop, Documents, Downloads, Pictures, Music, and Videos.",
-                  wraplength=690).pack(anchor="w")
-        ttk.Label(backup, text="AppData and Windows shell junctions are excluded. This is not a full system image and does not back up installed programs.",
-                  wraplength=690).pack(anchor="w", pady=(5, 0))
+        ttk.Label(backup, text="No USB is required. Choose a folder on this PC (for example, C:\\Win7ToWin10Backup). The app copies your user-profile files, including Desktop, Documents, Downloads, Pictures, Music, Videos, and hidden files.",
+                  wraplength=710).pack(anchor="w")
+        ttk.Label(backup, text="AppData and Windows shell junctions are excluded. Installed programs and drivers are not part of this backup. A same-drive backup does NOT protect against disk failure or a failed Windows upgrade.",
+                  wraplength=710).pack(anchor="w", pady=(5, 0))
         brow = ttk.Frame(backup)
         brow.pack(fill="x", pady=(9, 0))
         ttk.Label(brow, textvariable=self.backup_destination, wraplength=520).pack(
             side="left", fill="x", expand=True, padx=(0, 10))
-        ttk.Button(brow, text="Choose backup drive…", command=self.choose_backup).pack(side="right")
+        ttk.Button(brow, text="Choose backup folder…", command=self.choose_backup).pack(side="right")
 
         installer = ttk.LabelFrame(outer, text="2. Windows installation file", padding=12)
         installer.pack(fill="x", pady=(0, 12))
@@ -169,8 +192,10 @@ class UpgradeAssistant:
         ttk.Label(irow, textvariable=self.selected_file, wraplength=520).pack(
             side="left", fill="x", expand=True, padx=(0, 10))
         ttk.Button(irow, text="Browse…", command=self.choose_file).pack(side="right")
-        ttk.Label(installer, text="The Media Creation Tool is not manually unpacked. Microsoft Setup handles the installation files. Keep setup.exe beside its sources folder.",
-                  wraplength=690).pack(anchor="w", pady=(8, 0))
+        ttk.Label(installer, text="To migrate programs and drivers, run an in-place upgrade and choose 'Keep personal files and apps'. Windows Setup migrates only compatible apps/drivers; this cannot be guaranteed. If that option is missing, cancel Setup.",
+                  wraplength=710).pack(anchor="w", pady=(8, 0))
+        ttk.Label(installer, text="The Media Creation Tool is not manually unpacked. If using setup.exe, keep it beside the complete installation media, including the sources folder.",
+                  wraplength=710).pack(anchor="w", pady=(5, 0))
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(2, 8))
@@ -181,8 +206,8 @@ class UpgradeAssistant:
                    command=lambda: webbrowser.open(MICROSOFT_DOWNLOAD_URL)).pack(side="left", padx=(8, 0))
         ttk.Separator(outer).pack(fill="x", pady=(10, 8))
         ttk.Label(outer, textvariable=self.status, wraplength=700).pack(anchor="w")
-        ttk.Label(outer, text="In Setup, choose 'Upgrade this PC now' if offered, then select 'Keep personal files and apps'. Verify that choice before installing. Stop if it is unavailable.",
-                  wraplength=700).pack(anchor="w", pady=(12, 0))
+        ttk.Label(outer, text="IMPORTANT: In Windows Setup, select 'Keep personal files and apps'. This is intended to migrate personal files and compatible installed apps. Drivers may be migrated or replaced by compatible versions. If the option is unavailable, cancel; do not continue with 'Keep personal files only' or 'Nothing'.",
+                  wraplength=710).pack(anchor="w", pady=(12, 0))
         ttk.Label(outer, text="Windows 10 support ended October 14, 2025; it no longer receives regular security updates.",
                   wraplength=700).pack(anchor="w", pady=(10, 0))
 
@@ -192,7 +217,7 @@ class UpgradeAssistant:
         self.launch_button.configure(state="normal" if ready else "disabled")
 
     def choose_backup(self):
-        chosen = filedialog.askdirectory(parent=self.root, title="Choose an external backup drive/folder")
+        chosen = filedialog.askdirectory(parent=self.root, title="Choose a backup folder on this PC (or another drive)")
         if chosen:
             self.backup_destination.set(chosen)
             self.refresh_button()
@@ -217,21 +242,31 @@ class UpgradeAssistant:
             messagebox.showerror(APP_NAME, "The selected installer is no longer available.", parent=self.root)
             return
         try:
-            destination_drive = os.path.splitdrive(str(destination.resolve()))[0].lower()
-            if not destination_drive or destination_drive == system_drive():
-                messagebox.showerror(APP_NAME, "Choose a backup destination on a different drive from Windows (for example, USB drive D:).", parent=self.root)
+            resolved_destination = destination.resolve()
+            profile = Path.home().resolve()
+            try:
+                resolved_destination.relative_to(profile)
+                messagebox.showerror(APP_NAME, "Choose a backup folder outside your user profile (for example, C:\\Win7ToWin10Backup).", parent=self.root)
+                return
+            except ValueError:
+                pass
+            if not os.path.splitdrive(str(resolved_destination))[0]:
+                messagebox.showerror(APP_NAME, "Choose a valid folder with enough free space.", parent=self.root)
                 return
         except OSError as exc:
-            messagebox.showerror(APP_NAME, "Could not check the backup drive: {}".format(exc), parent=self.root)
+            messagebox.showerror(APP_NAME, "Could not check the backup folder: {}".format(exc), parent=self.root)
             return
 
-        if not messagebox.askyesno(APP_NAME,
-            "The app will copy your current Windows user profile to the selected drive before starting Setup. AppData and installed programs are not included. Continue?",
-            parent=self.root):
+        same_drive = os.path.splitdrive(str(resolved_destination))[0].lower() == system_drive()
+        warning = ("The app will copy your Windows user-profile files to this folder:\n{}\n\n".format(resolved_destination)
+                   + "This backup excludes AppData and installed programs. "
+                   + ("It is on the SAME drive as Windows, so it is not protection against drive failure or upgrade damage. " if same_drive else "")
+                   + "It is not a full system image. Continue?")
+        if not messagebox.askyesno(APP_NAME, warning, parent=self.root):
             return
 
         self.launch_button.configure(state="disabled")
-        self.status.set("Backing up your user files. Do not close the app or disconnect the backup drive…")
+        self.status.set("Backing up your user files. Do not close the app…")
         self.root.update_idletasks()
         try:
             backup_path, count = backup_user_profile(destination)
@@ -264,7 +299,7 @@ class UpgradeAssistant:
             launch_as_admin(target, cwd)
             self.status.set("Backup saved to {}. Windows Setup started.".format(backup_path))
             messagebox.showinfo(APP_NAME,
-                "Backup completed ({} files) at:\n{}\n\nIn Setup, choose 'Keep personal files and apps'. Verify that choice before installing.".format(count, backup_path),
+                "Backup completed ({} files) at:\n{}\n\nIn Setup, choose 'Keep personal files and apps'. This migrates compatible apps and files; drivers may be migrated or replaced. Cancel if the option is unavailable.".format(count, backup_path),
                 parent=self.root)
         except Exception as exc:
             logging.exception("Backup or installer launch failed")
