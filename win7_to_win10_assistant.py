@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Windows 7 -> Windows 10 upgrade launcher; Microsoft's Setup performs the upgrade."""
+"""Windows 7 -> Windows 10 upgrade launcher with a user-profile backup."""
 import ctypes
 import hashlib
 import logging
@@ -7,12 +7,17 @@ import os
 import shutil
 import sys
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
 APP_NAME = "Windows 7 to Windows 10 Assistant"
 MICROSOFT_DOWNLOAD_URL = "https://www.microsoft.com/software-download/windows10"
+PROFILE_EXCLUDES = {
+    "appdata", "application data", "local settings", "cookies", "recent",
+    "sendto", "start menu", "templates", "printHood".lower(), "netHood".lower(),
+}
 
 
 def app_data_dir():
@@ -38,6 +43,10 @@ def windows_version_text():
                                          v.major, v.minor, v.build)
 
 
+def system_drive():
+    return os.path.splitdrive(os.environ.get("SystemDrive", "C:"))[0].lower()
+
+
 def system_drive_free_space():
     if os.name != "nt":
         return "Unavailable"
@@ -54,6 +63,50 @@ def is_windows_executable(path):
             return stream.read(2) == b"MZ"
     except OSError:
         return False
+
+
+def backup_user_profile(destination):
+    """Copy the current user's profile, excluding volatile AppData and shell junctions."""
+    profile = Path.home().resolve()
+    destination = Path(destination).resolve()
+    if not profile.is_dir():
+        raise RuntimeError("Could not locate the current Windows user profile.")
+    try:
+        destination.relative_to(profile)
+        raise RuntimeError("Choose a backup folder outside your Windows user profile.")
+    except ValueError:
+        pass
+    target = destination / ("Win7ToWin10Backup_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+    target.mkdir(parents=True, exist_ok=False)
+
+    def ignore_profile(directory, names):
+        ignored = []
+        for name in names:
+            lower = name.lower()
+            full = Path(directory) / name
+            if lower in PROFILE_EXCLUDES or lower.startswith("ntuser.dat") or lower == "ntuser.ini":
+                ignored.append(name)
+            else:
+                try:
+                    if full.is_symlink():
+                        ignored.append(name)
+                except OSError:
+                    ignored.append(name)
+        return ignored
+
+    try:
+        shutil.copytree(str(profile), str(target / profile.name),
+                        symlinks=True, ignore=ignore_profile)
+    except Exception:
+        logging.exception("Profile backup failed; partial backup remains at %s", target)
+        raise
+    count = 0
+    for _root, _dirs, files in os.walk(str(target)):
+        count += len(files)
+    if count == 0:
+        raise RuntimeError("The backup contains no files. The upgrade was not started.")
+    logging.info("Profile backup completed at %s (%s files)", target, count)
+    return target, count
 
 
 def launch_as_admin(executable, working_directory):
@@ -74,12 +127,12 @@ class UpgradeAssistant:
     def __init__(self, root):
         self.root = root
         root.title(APP_NAME)
-        root.geometry("720x610")
-        root.minsize(650, 570)
+        root.geometry("760x700")
+        root.minsize(680, 640)
         root.option_add("*Font", "Segoe UI 10")
         self.selected_file = tk.StringVar(value="No installer selected")
-        self.backup_confirmed = tk.BooleanVar(value=False)
-        self.status = tk.StringVar(value="Select Microsoft's Media Creation Tool .exe.")
+        self.backup_destination = tk.StringVar(value="No backup drive selected")
+        self.status = tk.StringVar(value="Choose an external backup drive and Microsoft's installer.")
         self.build_ui()
         self.refresh_button()
 
@@ -88,46 +141,61 @@ class UpgradeAssistant:
         outer.pack(fill="both", expand=True)
         ttk.Label(outer, text="Windows 7 → Windows 10",
                   font=("Segoe UI", 19, "bold")).pack(anchor="w")
-        ttk.Label(outer, text="Launch the official Microsoft installer for an in-place upgrade.",
-                  wraplength=670).pack(anchor="w", pady=(5, 14))
+        ttk.Label(outer, text="Back up your user files first, then launch Microsoft's own installer.",
+                  wraplength=700).pack(anchor="w", pady=(5, 14))
         info = ttk.LabelFrame(outer, text="Computer information", padding=12)
         info.pack(fill="x", pady=(0, 12))
         ttk.Label(info, text="Detected system: " + windows_version_text()).pack(anchor="w")
         ttk.Label(info, text="System drive: " + system_drive_free_space()).pack(anchor="w", pady=(4, 0))
-        frame = ttk.LabelFrame(outer, text="Windows installation file", padding=12)
-        frame.pack(fill="x", pady=(0, 12))
-        ttk.Label(frame, text="Choose MediaCreationTool*.exe or setup.exe from complete extracted installation media.",
-                  wraplength=650).pack(anchor="w")
-        row = ttk.Frame(frame)
-        row.pack(fill="x", pady=(10, 0))
-        ttk.Label(row, textvariable=self.selected_file, wraplength=490).pack(
-            side="left", fill="x", expand=True, padx=(0, 10))
-        ttk.Button(row, text="Browse…", command=self.choose_file).pack(side="right")
-        ttk.Label(frame, text="The Media Creation Tool is not manually unpacked. Microsoft Setup handles the installation files. Keep setup.exe beside its sources folder.",
-                  wraplength=650).pack(anchor="w", pady=(10, 0))
-        backup = ttk.LabelFrame(outer, text="Before continuing", padding=12)
+
+        backup = ttk.LabelFrame(outer, text="1. Automatic personal-file backup", padding=12)
         backup.pack(fill="x", pady=(0, 12))
-        ttk.Label(backup, text="Back up important documents, photos, browser data, and irreplaceable files to an external drive first.",
-                  wraplength=650).pack(anchor="w")
-        ttk.Checkbutton(backup, text="I have backed up my important files.",
-                        variable=self.backup_confirmed, command=self.refresh_button).pack(anchor="w", pady=(10, 0))
+        ttk.Label(backup, text="Select an external drive or another drive with enough free space. The app copies your Windows user-profile files, including Desktop, Documents, Downloads, Pictures, Music, and Videos.",
+                  wraplength=690).pack(anchor="w")
+        ttk.Label(backup, text="AppData and Windows shell junctions are excluded. This is not a full system image and does not back up installed programs.",
+                  wraplength=690).pack(anchor="w", pady=(5, 0))
+        brow = ttk.Frame(backup)
+        brow.pack(fill="x", pady=(9, 0))
+        ttk.Label(brow, textvariable=self.backup_destination, wraplength=520).pack(
+            side="left", fill="x", expand=True, padx=(0, 10))
+        ttk.Button(brow, text="Choose backup drive…", command=self.choose_backup).pack(side="right")
+
+        installer = ttk.LabelFrame(outer, text="2. Windows installation file", padding=12)
+        installer.pack(fill="x", pady=(0, 12))
+        ttk.Label(installer, text="Choose Microsoft's MediaCreationTool*.exe or setup.exe from complete extracted installation media.",
+                  wraplength=690).pack(anchor="w")
+        irow = ttk.Frame(installer)
+        irow.pack(fill="x", pady=(9, 0))
+        ttk.Label(irow, textvariable=self.selected_file, wraplength=520).pack(
+            side="left", fill="x", expand=True, padx=(0, 10))
+        ttk.Button(irow, text="Browse…", command=self.choose_file).pack(side="right")
+        ttk.Label(installer, text="The Media Creation Tool is not manually unpacked. Microsoft Setup handles the installation files. Keep setup.exe beside its sources folder.",
+                  wraplength=690).pack(anchor="w", pady=(8, 0))
+
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(2, 8))
-        self.launch_button = ttk.Button(actions, text="Launch Windows Setup as administrator",
-                                        command=self.launch_installer)
+        self.launch_button = ttk.Button(actions, text="Back up files and launch Windows Setup",
+                                        command=self.backup_and_launch)
         self.launch_button.pack(side="left", fill="x", expand=True)
         ttk.Button(actions, text="Microsoft download page",
                    command=lambda: webbrowser.open(MICROSOFT_DOWNLOAD_URL)).pack(side="left", padx=(8, 0))
         ttk.Separator(outer).pack(fill="x", pady=(10, 8))
-        ttk.Label(outer, textvariable=self.status, wraplength=670).pack(anchor="w")
-        ttk.Label(outer, text="In Windows Setup, choose 'Keep personal files and apps'. If that option is unavailable, stop; do not continue with 'Nothing'.",
-                  wraplength=670).pack(anchor="w", pady=(12, 0))
+        ttk.Label(outer, textvariable=self.status, wraplength=700).pack(anchor="w")
+        ttk.Label(outer, text="In Setup, choose 'Upgrade this PC now' if offered, then select 'Keep personal files and apps'. Verify that choice before installing. Stop if it is unavailable.",
+                  wraplength=700).pack(anchor="w", pady=(12, 0))
         ttk.Label(outer, text="Windows 10 support ended October 14, 2025; it no longer receives regular security updates.",
-                  wraplength=670).pack(anchor="w", pady=(10, 0))
+                  wraplength=700).pack(anchor="w", pady=(10, 0))
 
     def refresh_button(self):
-        ready = self.selected_file.get() != "No installer selected" and self.backup_confirmed.get()
+        ready = (self.selected_file.get() != "No installer selected" and
+                 self.backup_destination.get() != "No backup drive selected")
         self.launch_button.configure(state="normal" if ready else "disabled")
+
+    def choose_backup(self):
+        chosen = filedialog.askdirectory(parent=self.root, title="Choose an external backup drive/folder")
+        if chosen:
+            self.backup_destination.set(chosen)
+            self.refresh_button()
 
     def choose_file(self):
         chosen = filedialog.askopenfilename(parent=self.root,
@@ -140,26 +208,45 @@ class UpgradeAssistant:
             messagebox.showerror(APP_NAME, "That file does not appear to be a valid Windows .exe.", parent=self.root)
             return
         self.selected_file.set(str(path))
-        self.status.set("Selected: {} ({:.1f} MB)".format(path.name, path.stat().st_size / 1048576))
         self.refresh_button()
 
-    def launch_installer(self):
+    def backup_and_launch(self):
         source = Path(self.selected_file.get())
+        destination = Path(self.backup_destination.get())
         if not source.is_file() or not is_windows_executable(source):
             messagebox.showerror(APP_NAME, "The selected installer is no longer available.", parent=self.root)
             return
-        if not self.backup_confirmed.get():
-            return
-        name = source.name.lower()
-        is_setup = name == "setup.exe"
-        is_mct = "mediacreationtool" in name
-        if not is_setup and not is_mct:
-            if not messagebox.askyesno(APP_NAME, "This is not a typical MediaCreationTool or setup.exe. Continue only if it is an authentic Microsoft installer.", parent=self.root):
-                return
         try:
+            destination_drive = os.path.splitdrive(str(destination.resolve()))[0].lower()
+            if not destination_drive or destination_drive == system_drive():
+                messagebox.showerror(APP_NAME, "Choose a backup destination on a different drive from Windows (for example, USB drive D:).", parent=self.root)
+                return
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, "Could not check the backup drive: {}".format(exc), parent=self.root)
+            return
+
+        if not messagebox.askyesno(APP_NAME,
+            "The app will copy your current Windows user profile to the selected drive before starting Setup. AppData and installed programs are not included. Continue?",
+            parent=self.root):
+            return
+
+        self.launch_button.configure(state="disabled")
+        self.status.set("Backing up your user files. Do not close the app or disconnect the backup drive…")
+        self.root.update_idletasks()
+        try:
+            backup_path, count = backup_user_profile(destination)
+            self.status.set("Backup complete: {} files. Preparing Windows Setup…".format(count))
+            name = source.name.lower()
+            is_setup = name == "setup.exe"
+            is_mct = "mediacreationtool" in name
+            if not is_setup and not is_mct:
+                if not messagebox.askyesno(APP_NAME, "This is not a typical MediaCreationTool or setup.exe. Continue only if it is an authentic Microsoft installer.", parent=self.root):
+                    self.status.set("Backup completed at {}. Installer was not launched.".format(backup_path))
+                    return
             if is_setup:
                 if not (source.parent / "sources").is_dir():
                     if not messagebox.askyesno(APP_NAME, "No adjacent sources folder was found. Continue anyway?", parent=self.root):
+                        self.status.set("Backup completed at {}. Installer was not launched.".format(backup_path))
                         return
                 target, cwd = source, source.parent
             else:
@@ -169,15 +256,24 @@ class UpgradeAssistant:
                 if source.resolve() != target.resolve():
                     shutil.copy2(str(source), str(target))
                 cwd = staging
-            digest = hashlib.sha256(target.read_bytes()).hexdigest()
-            logging.info("Launching %s SHA256=%s", target, digest)
+            digest = hashlib.sha256()
+            with target.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            logging.info("Launching %s SHA256=%s", target, digest.hexdigest())
             launch_as_admin(target, cwd)
-            self.status.set("Windows Setup started. Follow Microsoft's installer.")
-            messagebox.showinfo(APP_NAME, "In Setup, choose 'Upgrade this PC now' if offered, then select 'Keep personal files and apps'. Verify that choice before installing.", parent=self.root)
+            self.status.set("Backup saved to {}. Windows Setup started.".format(backup_path))
+            messagebox.showinfo(APP_NAME,
+                "Backup completed ({} files) at:\n{}\n\nIn Setup, choose 'Keep personal files and apps'. Verify that choice before installing.".format(count, backup_path),
+                parent=self.root)
         except Exception as exc:
-            logging.exception("Installer launch failed")
-            self.status.set("Could not launch installer: {}".format(exc))
-            messagebox.showerror(APP_NAME, "Could not launch installer:\n\n{}".format(exc), parent=self.root)
+            logging.exception("Backup or installer launch failed")
+            self.status.set("Stopped: {}".format(exc))
+            messagebox.showerror(APP_NAME,
+                "The backup or installer launch failed. Windows Setup was not intentionally continued.\n\n{}\n\nIf a partial backup exists, it is here:\n{}".format(exc, destination),
+                parent=self.root)
+        finally:
+            self.refresh_button()
 
 
 def main():
