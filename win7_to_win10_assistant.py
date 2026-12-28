@@ -200,7 +200,7 @@ class UpgradeAssistant:
         root.geometry("780x760")
         root.minsize(700, 700)
         self.selected_file = tk.StringVar(value="No installer selected")
-        self.backup_destination = tk.StringVar(value="No backup folder selected")
+        self.backup_destination = tk.StringVar(value="No backup drive selected")
         self.status = tk.StringVar(value="Choose a backup folder on this PC and Microsoft's installer.")
         self.build_ui()
         self.refresh_button()
